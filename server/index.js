@@ -308,7 +308,9 @@ app.post("/api/request-access", async (req, res) => {
     markFirstLogin(row.email);
     const session = sign({ email: row.email }, SESSION_SECONDS);
     res.cookie("session", session, cookieOpts(SESSION_SECONDS));
-    return res.json(req.get("x-crna-app") ? { ok: true, verified: true, token: session } : { ok: true, verified: true });
+    // trialDays lets the pop-up warn about the review gate (0 when the gate is off).
+    const trialDays = REVIEW_GATE_ON ? REVIEW_TRIAL_DAYS : 0;
+    return res.json(req.get("x-crna-app") ? { ok: true, verified: true, trialDays, token: session } : { ok: true, verified: true, trialDays });
   }
   res.json({ ok: true, verified: false, slow: outcome === "timeout" });
 });
