@@ -620,7 +620,11 @@ function accessBannerHtml() {
   if (!a || isReadOnly()) return "";
   if (a.reason === "trial") {
     const d = a.daysLeft;
-    return `<div class="gate-banner"><span><strong>${d} DAY${d !== 1 ? "S" : ""} LEFT TO READ REVIEWS.</strong> Everyone gets ${a.trialDays} days to check the site out. One review of your current or past assignment/job unlocks the site permanently &mdash; it takes 3 to 5 minutes and it's anonymous.</span><button type="button" class="gate-banner-btn" data-go-submit>Leave a review</button></div>`;
+    return `<div class="gate-banner gate-banner-trial">
+      <div class="gate-banner-head">${d} DAY${d !== 1 ? "S" : ""} LEFT TO READ REVIEWS</div>
+      <p class="gate-banner-text">Everyone gets ${a.trialDays} days to check the site out. One review of your current or past assignment/job unlocks the site permanently &mdash; it takes 3 to 5 minutes and it's anonymous.</p>
+      <button type="button" class="gate-banner-btn" data-go-submit>Leave a review</button>
+    </div>`;
   }
   if (a.reason === "locked") {
     return `<div class="gate-banner gate-banner-locked"><span><strong>&#128274; REVIEWS ARE LOCKED.</strong> Your ${a.trialDays} days of access have ended. One review of your current or past assignment/job unlocks the site permanently.</span><button type="button" class="gate-banner-btn" data-go-submit>Leave a review</button></div>`;
