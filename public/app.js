@@ -368,6 +368,11 @@ const state = {
   adminDeleteArmed: null,    // review id whose Delete button is waiting for its second tap
   adminTierArmed: null,      // member id whose "pull reviews" button is waiting for its second tap
   adminDeclare: null,        // role-check overview from /api/admin/declare
+  adminAudit: null,          // NBCRNA member-audit overview from /api/admin/audit
+  adminAuditNote: "",
+  adminAuditOpen: false,
+  adminNbcrnaEdit: null,     // member id whose NBCRNA # is being edited
+  adminNbcrnaDraft: "",
   adminDeclareNote: "",
   adminDeclareArmed: false,
   declareBusy: false,        // the in-app "which best describes you?" card
@@ -1793,15 +1798,63 @@ function attachGateHandlers() {
       if (!declaredRole || pickedTier() === "none") { errEl.textContent = "Pick the option that best describes you."; return; }
       if (!acceptedTerms) { errEl.textContent = "You have to accept the Terms of Use & Member Agreement to request access."; return; }
       errEl.textContent = "";
+      const ro = pickedTier() === "readonly";
+      // The server checks NBCRNA while they wait (usually a few seconds, up to ~45 s when it
+      // has to search the directory by name). A clean match signs them in on the spot.
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Checking your NBCRNA certification…";
+      const checking = document.createElement("p");
+      checking.className = "hint-text";
+      checking.id = "gate-checking";
+      checking.innerHTML = `<span class="spin"></span> Looking you up in the NBCRNA directory &mdash; this usually takes a few seconds. Please don't close this page.`;
+      submitBtn.insertAdjacentElement("afterend", checking);
       try {
-        await api("/api/request-access", { method: "POST", body: { firstName, lastName, nbcrnaNumber, email, phone, declaredRole, acceptedTerms, termsVersion, smsConsent, smsConsentText, ...signupSource() } });
-        const ro = pickedTier() === "readonly";
-        document.getElementById("gate-body").innerHTML = `<div class="empty-box"><p style="margin:0;font-weight:700">Submitted.</p><p class="hint-text">We check your first and last name and NBCRNA number against the NBCRNA credential record. You'll get an email once you're approved${ro ? " &mdash; for read-only access, as you chose above" : ""}.</p></div>`;
+        const out = await api("/api/request-access", { method: "POST", body: { firstName, lastName, nbcrnaNumber, email, phone, declaredRole, acceptedTerms, termsVersion, smsConsent, smsConsentText, ...signupSource() } });
+        if (out && out.verified) {
+          showVerifiedPopup(firstName, ro);
+          return;
+        }
+        document.getElementById("gate-body").innerHTML = `<div class="empty-box">
+          <p style="margin:0;font-weight:700">Submitted &mdash; one more step.</p>
+          <p class="hint-text">${out && out.slow
+            ? "The NBCRNA directory is slow right now, so we're still checking your name and number."
+            : "We couldn't confirm your name and NBCRNA number automatically, so a person will look at it."}
+            You'll receive an email shortly with your approval${ro ? " (read-only access, as you chose above)" : ""}. <strong>Please check your spam or junk folder</strong> &mdash; it comes from noreply@crnacritics.com.</p>
+          <p class="hint-text">If the name or number you typed doesn't match your NBCRNA record, the email will say what to fix.</p>
+        </div>`;
       } catch (e) {
+        checking.remove();
+        submitBtn.disabled = false;
+        submitBtn.textContent = ro ? "Agree & submit for read-only access" : "Agree & submit for verification";
         errEl.textContent = "Something went wrong saving your request. Try again.";
       }
     };
   }
+}
+
+// "Congratulations, you're verified" — shown the moment the NBCRNA check passes at sign-up.
+// The server already set the session cookie, so the button just loads the account and lands
+// on the create-password screen (same place the welcome-email link goes).
+function showVerifiedPopup(firstName, readOnly) {
+  const old = document.getElementById("verify-overlay");
+  if (old) old.remove();
+  const el = document.createElement("div");
+  el.id = "verify-overlay";
+  el.className = "verify-overlay";
+  el.innerHTML = `
+    <div class="verify-pop" role="dialog" aria-live="polite">
+      <div class="verify-pop-mark">&#10004;</div>
+      <div class="verify-pop-title">Congratulations${firstName ? ", " + esc(firstName) : ""} &mdash; you're verified!</div>
+      <p class="verify-pop-text">Your name and NBCRNA number matched the NBCRNA record, so you're in${readOnly ? " with read-only access, as you chose" : ""}. We also sent a welcome email with a sign-in link for later (check spam if you don't see it).</p>
+      <button class="primary-btn" id="verify-pop-go">Create my password &amp; start</button>
+    </div>`;
+  document.body.appendChild(el);
+  document.getElementById("verify-pop-go").onclick = async () => {
+    el.remove();
+    state.view = "loading";
+    render();
+    await init();
+  };
 }
 
 // ---------- search ----------
@@ -3681,6 +3734,38 @@ function isNewMember(r) {
   if (r.status !== "approved" || !r.decided_at) return false;
   return Date.now() - Date.parse(r.decided_at) < NEW_MEMBER_DAYS * 24 * 60 * 60 * 1000;
 }
+// The stored result of the automatic NBCRNA lookup (sign-up, re-check, or the daily audit).
+function nbcrnaCheckOf(r) {
+  try { return JSON.parse(r.nbcrna_check || "null") || {}; } catch (_) { return {}; }
+}
+function nbcrnaCheckLabel(r) {
+  const c = nbcrnaCheckOf(r);
+  if (!r.nbcrna_checked_at) return `<em>not checked against NBCRNA</em> (approved before the automatic check existed)`;
+  const when = ` <span style="color:#8A948E">(checked ${adminDate(r.nbcrna_checked_at)})</span>`;
+  if (c.verified) return `<span class="nbcrna-ok">✓ NBCRNA match</span> — ${esc(c.record ? `${c.record.name} · ${c.record.status || ""} · ${c.record.period || ""}` : c.reason || "")}${when}`;
+  return `<span class="nbcrna-bad">✗ Not verified</span> — ${esc(c.reason || "")}${c.record ? `<br>NBCRNA shows: ${esc(c.record.name)} · #${esc(String(c.record.certNumber || c.record.id || ""))} · ${esc(c.record.status || "")}` : ""}${when}`;
+}
+
+// Check result + Edit / Re-check (and Approve now for a pending/rejected row that now matches).
+// Used on the pending cards and inside an open member card.
+function nbcrnaControlsHtml(r) {
+  return `
+    <div class="hint-text" style="margin-top:3px">${nbcrnaCheckLabel(r)}</div>
+    ${state.adminNbcrnaEdit === r.id ? `
+      <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <input id="admin-nbcrna-input" inputmode="numeric" value="${esc(state.adminNbcrnaDraft || "")}" placeholder="NBCRNA #" style="max-width:140px">
+        <button class="tiny-btn approve" data-nbcrna-save="${r.id}">Save &amp; re-check</button>
+        <button class="tiny-btn" data-nbcrna-cancel="${r.id}">Cancel</button>
+      </div>
+      <p class="hint-text" style="margin:4px 0 0">Changes the number on their account and checks it against NBCRNA right now. Nothing is emailed.</p>` : `
+      <div style="margin-top:4px;display:flex;gap:6px;flex-wrap:wrap">
+        <button class="tiny-btn" data-nbcrna-edit="${r.id}">Edit NBCRNA #</button>
+        <button class="tiny-btn" data-nbcrna-recheck="${r.id}">Re-check NBCRNA</button>
+        ${r.status === "rejected" && nbcrnaCheckOf(r).verified ? `<button class="tiny-btn approve" data-nbcrna-approve="${r.id}">Approve now</button>` : ""}
+      </div>`}
+    ${state.adminNotes[r.id] && r.status === "pending" ? `<p class="hint-text" style="color:#1F5C57;font-weight:600;margin:4px 0 0">${esc(state.adminNotes[r.id])}</p>` : ""}`;
+}
+
 function memberCardHtml(r) {
   const open = state.adminOpenId === r.id;
   const confirming = state.adminConfirmId === r.id;
@@ -3715,7 +3800,7 @@ function memberCardHtml(r) {
           <tr><td class="stats-label">Phone</td><td>${phoneLinksHtml(r)}
             ${r.phone_bad_at ? `<div class="hint-text" style="color:#8C3A32;margin-top:4px">${esc(r.phone_bad_note || "Flagged as a wrong number")} · flagged ${adminDate(r.phone_bad_at)}</div>` : ""}
             ${r.phone ? `<div style="margin-top:4px"><button class="tiny-btn" data-phone-flag="${r.id}::${r.phone_bad_at ? 0 : 1}">${r.phone_bad_at ? "Number is fine — clear flag" : "Flag as wrong number"}</button></div>` : ""}</td></tr>
-          <tr><td class="stats-label">NBCRNA #</td><td>${esc(r.nbcrna_number)}</td></tr>
+          <tr><td class="stats-label">NBCRNA #</td><td>${esc(r.nbcrna_number)}${r.role === "srna" ? "" : nbcrnaControlsHtml(r)}</td></tr>
           ${r.role === "srna" ? "" : `<tr><td class="stats-label">Says they are</td><td>${declaredLabel(r)
             ? `${esc(declaredLabel(r))} <span style="color:#8A948E">(declared ${adminDate(r.attested_at)})</span>`
             : `<em>not answered yet</em> <span style="color:#8A948E">${r.declare_deadline_at ? `— read-only since ${adminDate(r.declare_deadline_at)} until they answer` : r.declare_asked_at ? `— asked ${adminDate(r.declare_asked_at)}` : "— joined before the role question"}</span>${r.status === "approved" ? ` <button class="tiny-btn" data-declare-send="${r.id}" style="margin-left:6px">${r.declare_asked_at ? "Resend" : "Send"} the question</button>` : ""}`}</td></tr>
@@ -4114,6 +4199,7 @@ async function renderAdmin() {
   loadAdminNames(); // second pass — the member list shouldn't wait on the name scan
   loadAdminFlags(); // so the Alerts badge is right from the start
   loadAdminDeclare(true); // role-check counts at the top of Members
+  loadAdminAudit(true);   // NBCRNA audit panel under it
 }
 
 async function loadAdminFlags(force) {
@@ -4226,6 +4312,51 @@ function roleCheckHtml() {
       ${state.adminDeclareNote ? `<p class="hint-text" style="color:#1F5C57;font-weight:600;margin:8px 0 0">${esc(state.adminDeclareNote)}</p>` : ""}
     </div>`;
 }
+// The NBCRNA member audit (Dec 1, 2026): the daily re-check of approved members whose stored
+// check isn't a clean match. Number mismatches are unapproved + emailed by the server.
+function auditPanelHtml() {
+  const a = state.adminAudit;
+  if (!a) return `<div class="card role-check"><div class="section-label">NBCRNA AUDIT</div><p class="hint-text" style="margin:0">Loading…</p></div>`;
+  const last = a.last;
+  const hour = a.hour > 12 ? `${a.hour - 12} pm` : a.hour === 0 ? "midnight" : a.hour === 12 ? "noon" : `${a.hour} am`;
+  const row = (l) => `<li><strong>${esc(l.name)}</strong> (typed #${esc(String(l.number))}) — ${esc(l.reason || "")}${l.record ? ` <span style="color:#8A948E">NBCRNA: ${esc(l.record)}</span>` : ""}${l.emailed === false ? ` <span style="color:#8C3A32">email failed</span>` : ""}</li>`;
+  return `
+    <div class="card role-check">
+      <div class="section-label">NBCRNA AUDIT &middot; ${a.pending.length} APPROVED MEMBER${a.pending.length === 1 ? "" : "S"} WITHOUT A CLEAN MATCH</div>
+      <p class="hint-text" style="margin-top:0">${a.on ? `Runs every day around ${hour} Eastern` : "<strong>Turned off</strong> (MEMBER_AUDIT or AUTO_VERIFY is off on the server)"}: re-checks approved CRNAs whose stored NBCRNA check isn't a clean match. A wrong or unknown <em>number</em> gets them unapproved and emailed the number NBCRNA lists (reviews kept). Name, status or period mismatches stay approved and are listed for you. Each member is re-checked at most every ${a.repeatDays} days.</p>
+      ${last ? `<p class="hint-text" style="margin:0 0 6px">Last run ${adminDate(last.ranAt)} (${esc(last.trigger)}): checked ${last.checked}, ${last.ok.length} confirmed clean, <strong style="color:#8C3A32">${last.unapproved.length} unapproved</strong>, ${last.review.length} for you to look at${last.errors.length ? `, ${last.errors.length} couldn't be checked` : ""}.</p>
+        ${last.unapproved.length ? `<ul class="hint-text" style="margin:0 0 6px 18px">${last.unapproved.map(row).join("")}</ul>` : ""}
+        ${last.review.length ? `<p class="hint-text" style="margin:0;font-weight:700">Your call:</p><ul class="hint-text" style="margin:0 0 6px 18px">${last.review.map(row).join("")}</ul>` : ""}` : `<p class="hint-text" style="margin:0 0 6px">Hasn't run yet.</p>`}
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;align-items:center">
+        <button class="tiny-btn approve" id="audit-run" ${a.running || !a.on ? "disabled" : ""}>${a.running ? "Running…" : "Run audit now"}</button>
+        ${a.pending.length ? `<button class="tiny-btn" id="audit-toggle">${state.adminAuditOpen ? "Hide" : "Show"} the ${a.pending.length} without a clean match</button>` : ""}
+      </div>
+      ${state.adminAuditOpen && a.pending.length ? `<ul class="hint-text" style="margin:8px 0 0 18px">${a.pending.map((l) => `<li><strong>${esc(l.name)}</strong> #${esc(String(l.number))} — ${esc(l.reason)}${l.auditCheckedAt ? ` <span style="color:#8A948E">(audited ${adminDate(l.auditCheckedAt)})</span>` : ""}</li>`).join("")}</ul>` : ""}
+      ${state.adminAuditNote ? `<p class="hint-text" style="color:#1F5C57;font-weight:600;margin:8px 0 0">${esc(state.adminAuditNote)}</p>` : ""}
+    </div>`;
+}
+async function loadAdminAudit(force) {
+  if (state.adminAudit && !force) return;
+  try { state.adminAudit = await api("/api/admin/audit"); } catch { state.adminAudit = { on: false, hour: 4, repeatDays: 30, last: null, pending: [], running: false }; }
+  paintAdmin();
+}
+function attachAuditHandlers() {
+  const run = document.getElementById("audit-run");
+  if (run) run.onclick = async () => {
+    run.disabled = true; run.textContent = "Checking NBCRNA… this can take a few minutes";
+    state.adminAuditNote = "";
+    try {
+      const out = await api("/api/admin/audit/run", { method: "POST", body: {} });
+      const s = out.summary || {};
+      state.adminAuditNote = s.skipped === "already running" ? "An audit is already running." : `Done: checked ${s.checked}, ${(s.ok || []).length} clean, ${(s.unapproved || []).length} unapproved and emailed, ${(s.review || []).length} for you to look at.`;
+      // Statuses may have changed — reload the member list too.
+      try { const data = await api("/api/admin/requests"); state.adminRequests = data.requests; } catch {}
+    } catch (e) { state.adminAuditNote = `Couldn't run (${e.message}).`; }
+    await loadAdminAudit(true);
+  };
+  const toggle = document.getElementById("audit-toggle");
+  if (toggle) toggle.onclick = () => { state.adminAuditOpen = !state.adminAuditOpen; paintAdmin(); };
+}
 async function loadAdminDeclare(force) {
   if (state.adminDeclare && !force) return;
   try { state.adminDeclare = await api("/api/admin/declare"); } catch { state.adminDeclare = { total: 0, declared: 0, unasked: [], waiting: [], overdue: [], paused: [], deadlineDays: 30 }; }
@@ -4291,12 +4422,13 @@ function paintAdmin() {
   const dupeCount = state.adminNames ? duplicateCandidates().length : 0;
   const membersSection = `
     ${roleCheckHtml()}
+    ${auditPanelHtml()}
     <div class="section-label" style="margin:10px 0">PENDING VERIFICATION (${pending.length})</div>
     ${pending.length === 0 ? `<p class="hint-text">Nothing waiting.</p>` : ""}
     ${pending.map((r) => `
       <div class="card">
         <div style="font-weight:700">${esc(r.name)}</div>
-        <div style="font-size:12px;color:#6B756F">NBCRNA ${esc(r.nbcrna_number)}</div>
+        <div style="font-size:12px;color:#6B756F">NBCRNA ${esc(r.nbcrna_number)}${r.role === "srna" ? "" : nbcrnaControlsHtml(r)}</div>
         <div style="font-size:12px;color:#6B756F">${esc(r.email)} · ${phoneLinksHtml(r)}</div>
         <div style="font-size:11px;color:#8A948E;margin-top:4px">${r.terms_accepted_at
           ? `Terms v${esc(r.terms_version || "?")} accepted ${esc(new Date(r.terms_accepted_at).toLocaleString())} · IP ${esc(r.terms_ip || "unknown")}${r.sms_consent ? ` · texts OK${r.sms_consent_at ? " since " + esc(new Date(r.sms_consent_at).toLocaleDateString()) : ""}` : " · no text opt-in"}`
@@ -4360,6 +4492,7 @@ function paintAdmin() {
   attachDirectoryHandlers();
   attachSrnaAdminHandlers();
   attachRoleCheckHandlers();
+  attachAuditHandlers();
   document.querySelectorAll("[data-decide]").forEach((btn) => {
     btn.onclick = async () => {
       const [id, decision] = btn.dataset.decide.split("::");
@@ -4500,6 +4633,75 @@ function attachMemberHandlers() {
         if (row) { row.phone_bad_at = out.phone_bad_at; row.phone_bad_note = out.phone_bad_note; }
         state.adminNotes[id] = val === "1" ? "Number flagged as wrong." : "Flag cleared.";
       } catch (e) { state.adminNotes[id] = `Couldn't change that (${e.message}).`; }
+      paintAdmin();
+    };
+  });
+  // NBCRNA # edit / re-check / approve-now (Dec 1, 2026)
+  document.querySelectorAll("[data-nbcrna-edit]").forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.nbcrnaEdit;
+      const row = state.adminRequests.find((x) => x.id === id);
+      state.adminNbcrnaEdit = id;
+      state.adminNbcrnaDraft = row ? String(row.nbcrna_number || "") : "";
+      paintAdmin();
+      const inp = document.getElementById("admin-nbcrna-input");
+      if (inp) { inp.focus(); inp.select(); }
+    };
+  });
+  document.querySelectorAll("[data-nbcrna-cancel]").forEach((btn) => {
+    btn.onclick = () => { state.adminNbcrnaEdit = null; state.adminNbcrnaDraft = ""; paintAdmin(); };
+  });
+  const nbcrnaInput = document.getElementById("admin-nbcrna-input");
+  if (nbcrnaInput) nbcrnaInput.oninput = () => { state.adminNbcrnaDraft = nbcrnaInput.value; };
+  const applyCheckResult = (id, out, verb) => {
+    const row = state.adminRequests.find((x) => x.id === id);
+    if (row && out.row) Object.assign(row, out.row);
+    const c = out.check || {};
+    state.adminNotes[id] = !out.check ? `${verb}. Automatic checking is turned off on the server.`
+      : c.verified ? `${verb}: ✓ NBCRNA match — ${c.record ? c.record.name : ""}${row && row.status !== "approved" ? ". You can approve them now." : ""}`
+      : `${verb}: ✗ not verified — ${c.reason || ""}`;
+  };
+  document.querySelectorAll("[data-nbcrna-save]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.nbcrnaSave;
+      const n = String(state.adminNbcrnaDraft || "").replace(/\D/g, "");
+      if (!n) { state.adminNotes[id] = "Type the NBCRNA number first."; paintAdmin(); return; }
+      btn.disabled = true; btn.textContent = "Checking NBCRNA…";
+      try {
+        const out = await api(`/api/admin/requests/${id}/nbcrna`, { method: "POST", body: { nbcrnaNumber: n } });
+        applyCheckResult(id, out, `Number saved as ${n}`);
+        state.adminNbcrnaEdit = null; state.adminNbcrnaDraft = "";
+      } catch (e) {
+        state.adminNotes[id] = e.message === "bad_number" ? "That doesn't look like an NBCRNA number." : `Couldn't save (${e.message}).`;
+      }
+      paintAdmin();
+    };
+  });
+  document.querySelectorAll("[data-nbcrna-recheck]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.nbcrnaRecheck;
+      btn.disabled = true; btn.textContent = "Checking NBCRNA…";
+      try {
+        const out = await api(`/api/admin/requests/${id}/recheck`, { method: "POST", body: {} });
+        applyCheckResult(id, out, "Re-checked");
+      } catch (e) {
+        state.adminNotes[id] = `Couldn't check (${e.message}).`;
+      }
+      paintAdmin();
+    };
+  });
+  document.querySelectorAll("[data-nbcrna-approve]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.dataset.nbcrnaApprove;
+      btn.disabled = true;
+      try {
+        await api(`/api/admin/requests/${id}/decide`, { method: "POST", body: { decision: "approved" } });
+        const row = state.adminRequests.find((x) => x.id === id);
+        if (row) { row.status = "approved"; row.decided_at = new Date().toISOString(); }
+        state.adminNotes[id] = "Approved. They've been emailed the welcome / sign-in link.";
+      } catch (e) {
+        state.adminNotes[id] = `Couldn't approve (${e.message}).`;
+      }
       paintAdmin();
     };
   });
