@@ -774,3 +774,4 @@ a.store-btn:focus-visible { outline: 3px solid #F5B301; outline-offset: 2px; }
 .verify-wait-title { font-family: 'Special Elite', monospace; font-size: 20px; line-height: 1.3; margin-bottom: 10px; }
 .verify-wait-text { font-size: 14px; line-height: 1.55; color: #3C4A45; margin: 0 0 10px; }
 .verify-wait-timer { font-size: 13px; color: #8A948E; margin: 0; min-height: 18px; }
+.verify-pop-warn { font-size: 13px; line-height: 1.5; color: #B3261E; background: #FDF1F0; border: 1px solid #E8B4AF; padding: 10px 12px; margin: 0 0 14px; text-align: left; }

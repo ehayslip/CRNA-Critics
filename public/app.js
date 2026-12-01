@@ -1824,7 +1824,7 @@ function attachGateHandlers() {
         clearInterval(timer);
         if (out && out.verified) {
           gateBody.innerHTML = `<div class="empty-box"><p style="margin:0;font-weight:700">Verified.</p><p class="hint-text">Tap the button to create your password and start.</p></div>`;
-          showVerifiedPopup(firstName, ro);
+          showVerifiedPopup(firstName, ro, out.trialDays);
           return;
         }
         gateBody.innerHTML = `<div class="verify-wait verify-wait-email">
@@ -1852,7 +1852,7 @@ function attachGateHandlers() {
 // "Congratulations, you're verified" — shown the moment the NBCRNA check passes at sign-up.
 // The server already set the session cookie, so the button just loads the account and lands
 // on the create-password screen (same place the welcome-email link goes).
-function showVerifiedPopup(firstName, readOnly) {
+function showVerifiedPopup(firstName, readOnly, trialDays) {
   const old = document.getElementById("verify-overlay");
   if (old) old.remove();
   const el = document.createElement("div");
@@ -1863,6 +1863,7 @@ function showVerifiedPopup(firstName, readOnly) {
       <div class="verify-pop-mark">&#10004;</div>
       <div class="verify-pop-title">Congratulations${firstName ? ", " + esc(firstName) : ""} &mdash; you're verified!</div>
       <p class="verify-pop-text">Your name and NBCRNA number matched the NBCRNA record, so you're in${readOnly ? " with read-only access, as you chose" : ""}. We also sent a welcome email with a sign-in link for later (check spam if you don't see it).</p>
+      ${!readOnly && trialDays > 0 ? `<p class="verify-pop-warn"><strong>Heads up: you have ${trialDays} days to look around.</strong> After that, the reviews are hidden until you post one of your own. If you forget and get locked out, don't worry &mdash; leave <strong>one review</strong> of a current or past assignment/job and you'll have permanent access.</p>` : ""}
       <button class="primary-btn" id="verify-pop-go">Create my password &amp; start</button>
     </div>`;
   document.body.appendChild(el);
