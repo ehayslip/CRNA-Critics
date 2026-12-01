@@ -1801,32 +1801,49 @@ function attachGateHandlers() {
       const ro = pickedTier() === "readonly";
       // The server checks NBCRNA while they wait (usually a few seconds, up to ~45 s when it
       // has to search the directory by name). A clean match signs them in on the spot.
-      submitBtn.disabled = true;
-      submitBtn.textContent = "Checking your NBCRNA certification…";
-      const checking = document.createElement("p");
-      checking.className = "hint-text";
-      checking.id = "gate-checking";
-      checking.innerHTML = `<span class="spin"></span> Looking you up in the NBCRNA directory &mdash; this usually takes a few seconds. Please don't close this page.`;
-      submitBtn.insertAdjacentElement("afterend", checking);
+      // The form is replaced by a big "verifying" card so nobody wonders whether the tap worked.
+      const gateBody = document.getElementById("gate-body");
+      const formHtml = gateBody.innerHTML;
+      const scrollY = window.scrollY;
+      gateBody.innerHTML = `<div class="verify-wait" aria-live="polite">
+          <div class="verify-wait-glass">&#8987;</div>
+          <div class="verify-wait-title"><span class="spin spin-lg"></span> Verifying your NBCRNA credential&hellip;</div>
+          <p class="verify-wait-text">We're matching your name and NBCRNA number against the NBCRNA directory. This usually takes a few seconds, sometimes up to a minute. <strong>Please keep this page open.</strong></p>
+          <p class="verify-wait-timer" id="verify-wait-timer"></p>
+        </div>`;
+      window.scrollTo(0, 0);
+      const t0 = Date.now();
+      const timer = setInterval(() => {
+        const el = document.getElementById("verify-wait-timer");
+        if (!el) { clearInterval(timer); return; }
+        const s = Math.round((Date.now() - t0) / 1000);
+        el.textContent = s < 8 ? "" : s < 25 ? "Still checking… the NBCRNA directory can be slow." : "Almost there — searching the directory by name.";
+      }, 1000);
       try {
         const out = await api("/api/request-access", { method: "POST", body: { firstName, lastName, nbcrnaNumber, email, phone, declaredRole, acceptedTerms, termsVersion, smsConsent, smsConsentText, ...signupSource() } });
+        clearInterval(timer);
         if (out && out.verified) {
+          gateBody.innerHTML = `<div class="empty-box"><p style="margin:0;font-weight:700">Verified.</p><p class="hint-text">Tap the button to create your password and start.</p></div>`;
           showVerifiedPopup(firstName, ro);
           return;
         }
-        document.getElementById("gate-body").innerHTML = `<div class="empty-box">
-          <p style="margin:0;font-weight:700">Submitted &mdash; one more step.</p>
-          <p class="hint-text">${out && out.slow
-            ? "The NBCRNA directory is slow right now, so we're still checking your name and number."
-            : "We couldn't confirm your name and NBCRNA number automatically, so a person will look at it."}
-            You'll receive an email shortly with your approval${ro ? " (read-only access, as you chose above)" : ""}. <strong>Please check your spam or junk folder</strong> &mdash; it comes from noreply@crnacritics.com.</p>
-          <p class="hint-text">If the name or number you typed doesn't match your NBCRNA record, the email will say what to fix.</p>
+        gateBody.innerHTML = `<div class="verify-wait verify-wait-email">
+          <div class="verify-wait-glass">&#9993;</div>
+          <div class="verify-wait-title">Check your email for the next step</div>
+          <p class="verify-wait-text">${out && out.slow
+            ? "The NBCRNA directory is slow right now, so we're still checking your name and number in the background."
+            : "We couldn't match your name and NBCRNA number automatically, so a person will look at your request."}
+            You'll get an email shortly${ro ? " (read-only access, as you chose above)" : ""} with either your approval and sign-in link, or instructions on what to fix.</p>
+          <p class="verify-wait-text"><strong>Please check your spam or junk folder</strong> &mdash; the email comes from <strong>noreply@crnacritics.com</strong>.</p>
+          <p class="hint-text" style="margin:8px 0 0">Tip: the name and number have to match your NBCRNA record exactly (legal first and last name, certification number without extra digits).</p>
         </div>`;
       } catch (e) {
-        checking.remove();
-        submitBtn.disabled = false;
-        submitBtn.textContent = ro ? "Agree & submit for read-only access" : "Agree & submit for verification";
-        errEl.textContent = "Something went wrong saving your request. Try again.";
+        clearInterval(timer);
+        gateBody.innerHTML = formHtml;
+        window.scrollTo(0, scrollY);
+        attachGateHandlers();
+        const err = document.getElementById("gate-error");
+        if (err) err.textContent = "Something went wrong saving your request. Please try again.";
       }
     };
   }

@@ -765,3 +765,12 @@ a.store-btn:focus-visible { outline: 3px solid #F5B301; outline-offset: 2px; }
 .verify-pop-text { font-size: 13px; line-height: 1.5; color: #3C4A45; margin: 0 0 16px; }
 .nbcrna-ok { color: #1F5C57; font-weight: 700; }
 .nbcrna-bad { color: #8C3A32; font-weight: 700; }
+.spin-lg { width: 18px; height: 18px; border-width: 3px; vertical-align: -3px; margin-right: 8px; }
+.verify-wait { background: #fff; border: 2px solid #0B1526; padding: 28px 20px 22px; text-align: center; margin-top: 4px; }
+.verify-wait-email { border-color: #F5B301; }
+.verify-wait-glass { font-size: 44px; line-height: 1; margin-bottom: 10px; animation: tilt 1.6s ease-in-out infinite; }
+.verify-wait-email .verify-wait-glass { animation: none; }
+@keyframes tilt { 0%, 100% { transform: rotate(0deg); } 50% { transform: rotate(180deg); } }
+.verify-wait-title { font-family: 'Special Elite', monospace; font-size: 20px; line-height: 1.3; margin-bottom: 10px; }
+.verify-wait-text { font-size: 14px; line-height: 1.55; color: #3C4A45; margin: 0 0 10px; }
+.verify-wait-timer { font-size: 13px; color: #8A948E; margin: 0; min-height: 18px; }
