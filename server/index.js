@@ -3,6 +3,7 @@ const express = require("express");
 const cookieParser = require("cookie-parser");
 const crypto = require("crypto");
 const path = require("path");
+const fs = require("fs");
 
 const db = require("./db");
 const { sign, verify, hashPassword, verifyPassword } = require("./auth");
@@ -3313,12 +3314,38 @@ app.get("/sitemap.xml", (req, res) => {
   );
 });
 
+// index.html is served with each script/stylesheet URL stamped with that file's modification
+// time (/app.js?v=1764550300000). "no-cache" alone wasn't enough: on Dec 1, 2026 Eric's Safari
+// kept running the previous app.js after a deploy, so the server approved his test sign-up in
+// under a second while the page still showed the old "Submitted." text. A changed URL can't be
+// served from any cache, so a fresh page load always runs the current build.
+const PUBLIC_DIR = path.join(__dirname, "..", "public");
+const indexHtmlCache = { mtime: 0, html: "" };
+function indexHtml() {
+  const file = path.join(PUBLIC_DIR, "index.html");
+  const mtime = fs.statSync(file).mtimeMs;
+  if (indexHtmlCache.mtime !== mtime) {
+    let html = fs.readFileSync(file, "utf8");
+    for (const asset of ["/terms.js", "/guidelines.js", "/app.js", "/styles.css"]) {
+      let v = 0;
+      try { v = Math.round(fs.statSync(path.join(PUBLIC_DIR, asset)).mtimeMs); } catch (_) {}
+      html = html.split(`"${asset}"`).join(`"${asset}?v=${v}"`);
+    }
+    indexHtmlCache.mtime = mtime;
+    indexHtmlCache.html = html;
+  }
+  return indexHtmlCache.html;
+}
+function sendIndex(res, cacheControl = "no-cache") {
+  res.set("Cache-Control", cacheControl);
+  res.type("html").send(indexHtml());
+}
+
 // crnacritics.com/admin — the admin login. Same single-page app as everywhere else (it opens the
 // admin screen when it sees this path); served explicitly so it can be kept out of search results.
 app.get("/admin", (req, res) => {
-  res.set("Cache-Control", "no-store");
   res.set("X-Robots-Tag", "noindex, nofollow");
-  res.sendFile(path.join(__dirname, "..", "public", "index.html"));
+  sendIndex(res, "no-store");
 });
 
 app.get("/feedback", (req, res) => {
@@ -3345,13 +3372,13 @@ app.get("/video", (req, res) => {
 // Code and styles: browsers must re-check on every load (ETag makes that a cheap 304), so a
 // deploy shows up on the next visit instead of whenever Safari feels like it. Images keep a week.
 app.use(express.static(path.join(__dirname, "..", "public"), {
+  index: false, // "/" falls through to sendIndex() below, which stamps the asset URLs
   setHeaders(res, filePath) {
     if (/\.(js|css|html)$/.test(filePath)) res.set("Cache-Control", "no-cache");
   },
 }));
 app.get("*", (req, res) => {
-  res.set("Cache-Control", "no-cache");
-  res.sendFile(path.join(__dirname, "..", "public", "index.html"));
+  sendIndex(res);
 });
 
 const server = app.listen(PORT, () => {
