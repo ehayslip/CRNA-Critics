@@ -140,11 +140,21 @@ addColumnIfMissing("access_requests", "last_feedback_nudged_at", "TEXT");
 addColumnIfMissing("access_requests", "unsubscribed_at", "TEXT");
 // Beta feedback form: when the admin last sent a member the link (resend overwrites this).
 addColumnIfMissing("access_requests", "feedback_sent_at", "TEXT");
+// Member audit (Dec 1, 2026): when the daily re-check of approved members last looked at this row.
+addColumnIfMissing("access_requests", "audit_checked_at", "TEXT");
 
 // Admin-approved name merges. `alias_norm` is the normalized spelling a member typed;
 // `canonical` is the one name it should be filed under. Kept in the database, not in code,
 // so merging a newly-noticed duplicate never needs a deploy.
 db.exec(`
+  -- One row per run of the member audit (daily, or "Run audit now" in Admin): what it found and did.
+  CREATE TABLE IF NOT EXISTS member_audits (
+    id TEXT PRIMARY KEY,
+    ran_at TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'daily',
+    summary TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS name_aliases (
     id TEXT PRIMARY KEY,
     alias_norm TEXT NOT NULL UNIQUE,
