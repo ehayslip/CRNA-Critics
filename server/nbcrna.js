@@ -167,7 +167,8 @@ async function findByNameAndNumber(name, want, deps) {
   return { hits, seen, record };
 }
 
-// → { verified, reason, record? }  (throws only on network/layout problems)
+// → { verified, kind, reason, record? }  (throws only on network/layout problems)
+// kind: ok | no_record | number | name | status | expired — a stable code for the reason text.
 // `deps` lets tests swap the network calls.
 async function checkApplicant({ name, nbcrna_number }, now = new Date(), deps = {}) {
   const lookup = deps.lookupNbcrna || lookupNbcrna;
@@ -183,38 +184,38 @@ async function checkApplicant({ name, nbcrna_number }, now = new Date(), deps = 
       const who = `${tokens[0] || ""} ${tokens[tokens.length - 1] || ""}`.trim();
       if (!viaName.hits.length) {
         return {
-          verified: false,
+          verified: false, kind: "no_record",
           reason: `no NBCRNA record for #${want}, and nobody named "${who}" in the NBCRNA directory`,
           record: rec.found ? rec : undefined,
         };
       }
       const others = viaName.seen.map((r) => `${r.name} (#${r.certNumber})`);
       return {
-        verified: false,
+        verified: false, kind: "number",
         reason: `no NBCRNA record for #${want}; the directory has ${others.length ? others.join(", ") : `"${who}" with a different number`} — number doesn't match`,
         record: viaName.seen[0] || (rec.found ? rec : undefined),
       };
     } else {
       // Fallback disabled — report what the direct lookup said.
-      if (!rec.found) return { verified: false, reason: rec.reason };
-      return { verified: false, reason: `number mismatch (NBCRNA shows #${rec.certNumber || rec.id})`, record: rec };
+      if (!rec.found) return { verified: false, kind: "no_record", reason: rec.reason };
+      return { verified: false, kind: "number", reason: `number mismatch (NBCRNA shows #${rec.certNumber || rec.id})`, record: rec };
     }
   }
   if (!namesMatch(name, rec.name)) {
-    return { verified: false, reason: `name mismatch — NBCRNA #${want} belongs to "${rec.name}"`, record: rec };
+    return { verified: false, kind: "name", reason: `name mismatch — NBCRNA #${want} belongs to "${rec.name}"`, record: rec };
   }
   if (!ACTIVE_STATUSES.includes(rec.status.trim().toLowerCase())) {
-    return { verified: false, reason: `status is "${rec.status || "blank"}"`, record: rec };
+    return { verified: false, kind: "status", reason: `status is "${rec.status || "blank"}"`, record: rec };
   }
   // Only an *expired* period fails the check. A CRNA who recertifies early shows
   // a "Current Certification Period" that starts in the future (e.g. 01/01/2027 -
   // 12/31/2030 while it's still 2026) — they're certified now, just already
   // renewed, so a future start date is fine.
   if (!rec.periodEnd || rec.periodEnd < now) {
-    return { verified: false, reason: `certification period "${rec.period || "blank"}" has expired`, record: rec };
+    return { verified: false, kind: "expired", reason: `certification period "${rec.period || "blank"}" has expired`, record: rec };
   }
   return {
-    verified: true,
+    verified: true, kind: "ok",
     reason: `NBCRNA number, name and active status all match${rec.foundVia ? ` (found via ${rec.foundVia})` : ""}`,
     record: rec,
   };
