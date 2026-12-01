@@ -25,6 +25,10 @@ const FEEDBACK_LINK_SECONDS = 60 * 60 * 24 * 60; // beta feedback links stay ope
 const MIN_PASSWORD_LENGTH = 8;
 // New sign-ups are checked against the NBCRNA public lookup and approved on a clean match. AUTO_VERIFY=off turns it off.
 const AUTO_VERIFY = String(process.env.AUTO_VERIFY || "on").toLowerCase() !== "off";
+// How long the sign-up request waits for the NBCRNA answer before telling the applicant to
+// watch their inbox. The direct lookup takes ~2 s; the directory fallback (headless browser)
+// can take 20-30 s.
+const INSTANT_VERIFY_MS = Math.max(5000, Number(process.env.INSTANT_VERIFY_MS) || 45000);
 
 app.use(express.json());
 app.use(cookieParser());
@@ -291,11 +295,21 @@ app.post("/api/request-access", async (req, res) => {
   stampSignupSource(email, req.body);
   const row = db.prepare("SELECT * FROM access_requests WHERE email = ?").get(email);
 
-  res.json({ ok: true });
-
-  // Eric chose (Sep 19, 2026): check NBCRNA in the background and approve a clean
-  // match on the spot; anything else goes to his inbox with Approve / Reject.
-  handleNewRequest(row, { wasRejected: existing?.status === "rejected" }).catch((e) => console.error("New-request handling failed:", e.message));
+  // Eric chose (Sep 19, 2026): check NBCRNA and approve a clean match on the spot; anything
+  // else goes to his inbox with Approve / Reject. Since Dec 1, 2026 the applicant waits for
+  // the answer (up to INSTANT_VERIFY_MS) so a clean match sees "you're verified" right away
+  // and is signed in; if the lookup is slow it keeps running in the background and the page
+  // says to watch for the email instead.
+  const handling = handleNewRequest(row, { wasRejected: existing?.status === "rejected" })
+    .catch((e) => { console.error("New-request handling failed:", e.message); return "pending"; });
+  const outcome = await Promise.race([handling, new Promise((r) => setTimeout(r, INSTANT_VERIFY_MS, "timeout").unref())]);
+  if (outcome === "approved") {
+    markFirstLogin(row.email);
+    const session = sign({ email: row.email }, SESSION_SECONDS);
+    res.cookie("session", session, cookieOpts(SESSION_SECONDS));
+    return res.json(req.get("x-crna-app") ? { ok: true, verified: true, token: session } : { ok: true, verified: true });
+  }
+  res.json({ ok: true, verified: false, slow: outcome === "timeout" });
 });
 
 
@@ -848,7 +862,7 @@ async function handleNewRequest(row, { wasRejected = false } = {}) {
     try {
       check = await checkApplicant(row);
     } catch (e) {
-      check = { verified: false, error: true, reason: `couldn't reach the NBCRNA lookup (${e.message})` };
+      check = { verified: false, error: true, kind: "error", reason: `couldn't reach the NBCRNA lookup (${e.message})` };
     }
     db.prepare("UPDATE access_requests SET nbcrna_check=?, nbcrna_checked_at=? WHERE id=?").run(
       JSON.stringify(check).slice(0, 2000),
@@ -869,11 +883,163 @@ async function handleNewRequest(row, { wasRejected = false } = {}) {
     if (r.changes === 1) {
       sendWelcomeEmail(row).catch((e) => console.error("Failed to send welcome email:", e.message));
       // No admin notice on auto-approval (Eric turned it off Oct 5, 2026).
-      return;
+      return "approved";
     }
   }
   sendVerifyRequestEmail(row, check);
+  return "pending";
 }
+
+// Runs the NBCRNA check for a row and stores the result. Never throws: a network problem is
+// stored as { verified:false, error:true } so the caller can tell "couldn't check" from "failed".
+async function recheckNbcrna(row) {
+  let check;
+  try {
+    check = await checkApplicant(row);
+  } catch (e) {
+    check = { verified: false, error: true, kind: "error", reason: `couldn't reach the NBCRNA lookup (${e.message})` };
+  }
+  db.prepare("UPDATE access_requests SET nbcrna_check=?, nbcrna_checked_at=? WHERE id=?").run(
+    JSON.stringify(check).slice(0, 2000), new Date().toISOString(), row.id
+  );
+  return check;
+}
+
+function storedCheck(row) {
+  try { return JSON.parse(row.nbcrna_check || "null"); } catch (_) { return null; }
+}
+
+// ---------- Admin: fix a member's NBCRNA number (Dec 1, 2026) ----------
+// A real CRNA who typed the wrong number no longer has to be kicked out and re-apply: Eric
+// corrects the number here, the check re-runs against NBCRNA on the spot, and the result is
+// stored. A pending/rejected applicant whose corrected number now matches can be approved
+// with the usual decide button.
+app.post("/api/admin/requests/:id/nbcrna", requireAdmin, async (req, res) => {
+  const row = db.prepare("SELECT * FROM access_requests WHERE id = ?").get(req.params.id);
+  if (!row) return res.status(404).json({ error: "not_found" });
+  if (row.role === "srna") return res.status(400).json({ error: "student" });
+  const number = String(req.body?.nbcrnaNumber || "").replace(/\D/g, "");
+  if (!number || number.length > 10) return res.status(400).json({ error: "bad_number" });
+  db.prepare("UPDATE access_requests SET nbcrna_number=? WHERE id=?").run(number, row.id);
+  const fresh = db.prepare("SELECT * FROM access_requests WHERE id = ?").get(row.id);
+  const check = AUTO_VERIFY ? await recheckNbcrna(fresh) : null;
+  res.json({ ok: true, check, row: adminRow(db.prepare("SELECT * FROM access_requests WHERE id = ?").get(row.id)) });
+});
+
+// Re-run the check only (no number change) — the "Re-check NBCRNA" button on a member card.
+app.post("/api/admin/requests/:id/recheck", requireAdmin, async (req, res) => {
+  const row = db.prepare("SELECT * FROM access_requests WHERE id = ?").get(req.params.id);
+  if (!row) return res.status(404).json({ error: "not_found" });
+  if (row.role === "srna") return res.status(400).json({ error: "student" });
+  const check = await recheckNbcrna(row);
+  res.json({ ok: true, check, row: adminRow(db.prepare("SELECT * FROM access_requests WHERE id = ?").get(row.id)) });
+});
+
+// ---------- Member audit (Dec 1, 2026) ----------
+//
+// Eric's rule: an approved member whose NBCRNA number doesn't match the directory record is
+// unapproved and emailed how to fix it. The audit runs once a day (AUDIT_HOUR, Eastern) and
+// from "Run audit now" in Admin. It only looks at approved CRNAs whose stored check isn't a
+// clean match (approved by hand, lookup failed at sign-up, or never checked) and re-checks
+// them against NBCRNA:
+//   - clean match            → stored; nothing else to do, never looked at again
+//   - number wrong / no record → rejected with the "number doesn't match" email (reviews kept)
+//   - name / status / expired  → left approved, listed for Eric (nicknames and early recerts
+//                               are usually fine — his call)
+//   - lookup error             → tried again next run
+// Rows get audit_checked_at so a name-mismatch isn't re-reported every day (AUDIT_REPEAT_DAYS).
+const AUDIT_HOUR = Number(process.env.AUDIT_HOUR ?? 4);
+const AUDIT_REPEAT_DAYS = Number(process.env.AUDIT_REPEAT_DAYS || 30);
+const AUDIT_ON = String(process.env.MEMBER_AUDIT || "on").toLowerCase() !== "off";
+let auditRunning = false;
+let lastAuditDay = null;
+
+function auditCandidates() {
+  return db.prepare("SELECT * FROM access_requests WHERE status='approved' AND role IN ('crna','crna_readonly') ORDER BY decided_at DESC").all()
+    .filter((r) => {
+      const c = storedCheck(r);
+      return !(c && c.verified === true);
+    });
+}
+
+async function runMemberAudit({ trigger = "daily", force = false } = {}) {
+  if (auditRunning) return { skipped: "already running" };
+  auditRunning = true;
+  const summary = { ranAt: new Date().toISOString(), trigger, checked: 0, ok: [], unapproved: [], review: [], errors: [], skipped: 0 };
+  try {
+    const cutoff = Date.now() - AUDIT_REPEAT_DAYS * 86400000;
+    for (const row of auditCandidates()) {
+      if (!force && row.audit_checked_at && Date.parse(row.audit_checked_at) > cutoff) { summary.skipped++; continue; }
+      summary.checked++;
+      const check = await recheckNbcrna(row);
+      // A lookup error isn't stamped, so the row is tried again on the next run.
+      if (!(check.error || check.kind === "error")) db.prepare("UPDATE access_requests SET audit_checked_at=? WHERE id=?").run(new Date().toISOString(), row.id);
+      const line ={ id: row.id, name: row.name, email: row.email, number: row.nbcrna_number, reason: check.reason, record: check.record ? `${check.record.name} #${check.record.certNumber || check.record.id} ${check.record.status || ""}`.trim() : null };
+      if (check.verified) { summary.ok.push(line); continue; }
+      if (check.error || check.kind === "error") { summary.errors.push(line); continue; }
+      if (check.kind === "number" || check.kind === "no_record") {
+        // Unapprove + email, exactly as Eric does by hand. The note tells them the number NBCRNA has for their name.
+        const note = check.record && check.record.certNumber && digitsOnlyLocal(check.record.certNumber) !== digitsOnlyLocal(row.nbcrna_number)
+          ? `You entered ${row.nbcrna_number}. NBCRNA's directory lists ${check.record.name} as #${check.record.certNumber}.`
+          : `You entered ${row.nbcrna_number}, which NBCRNA has no record of.`;
+        try {
+          await rejectWithReason(row, { reason: "number", note });
+          line.emailed = true;
+        } catch (e) {
+          line.emailed = false; line.error = e.message;
+        }
+        summary.unapproved.push(line);
+        continue;
+      }
+      summary.review.push(line);
+    }
+    db.prepare("INSERT INTO member_audits (id, ran_at, trigger, summary) VALUES (?,?,?,?)").run(crypto.randomUUID(), summary.ranAt, trigger, JSON.stringify(summary).slice(0, 20000));
+    if (summary.unapproved.length || summary.review.length || summary.errors.length) sendAuditEmail(summary);
+    console.log(`Member audit (${trigger}): checked ${summary.checked}, ok ${summary.ok.length}, unapproved ${summary.unapproved.length}, for review ${summary.review.length}, errors ${summary.errors.length}`);
+  } finally {
+    auditRunning = false;
+  }
+  return summary;
+}
+const digitsOnlyLocal = (v) => String(v || "").replace(/\D/g, "").replace(/^0+/, "");
+
+function sendAuditEmail(s) {
+  if (!process.env.ADMIN_EMAIL) return;
+  const li = (arr, extra) => arr.map((l) => `<li><strong>${escapeHtml(l.name)}</strong> (${escapeHtml(l.email)}, typed #${escapeHtml(String(l.number))}) &mdash; ${escapeHtml(l.reason || "")}${extra ? extra(l) : ""}</li>`).join("");
+  const parts = [];
+  if (s.unapproved.length) parts.push(`<h3 style="color:#8C3A32;margin-bottom:4px;">Unapproved &amp; emailed (${s.unapproved.length})</h3><ul>${li(s.unapproved, (l) => l.emailed === false ? ` <span style="color:#8C3A32;">(email FAILED: ${escapeHtml(l.error || "")})</span>` : "")}</ul><p style="color:#555;font-size:13px;">They got the "number doesn't match" email with the number NBCRNA lists and how to re-apply. Their reviews are kept. Or fix the number yourself: Site admin &rarr; Members &rarr; Edit NBCRNA #.</p>`);
+  if (s.review.length) parts.push(`<h3 style="color:#B87F1E;margin-bottom:4px;">Still approved, your call (${s.review.length})</h3><ul>${li(s.review)}</ul><p style="color:#555;font-size:13px;">Number matches a record but the name, status or period doesn't line up. Usually a nickname or an early recert. Reject from Admin if it's not them.</p>`);
+  if (s.errors.length) parts.push(`<h3 style="margin-bottom:4px;">Couldn't check (${s.errors.length})</h3><ul>${li(s.errors)}</ul><p style="color:#555;font-size:13px;">NBCRNA didn't answer. They'll be tried again on the next run.</p>`);
+  // No "verify" in the subject so the sign-up Gmail filter and the 2-hour filing task ignore it.
+  sendEmail({
+    to: process.env.ADMIN_EMAIL,
+    subject: `CRNA Critics — member audit: ${s.unapproved.length} unapproved, ${s.review.length} to look at${s.errors.length ? `, ${s.errors.length} unchecked` : ""}`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;">${emailHeaderHtml(BASE_URL, 560)}
+      <p>Daily NBCRNA re-check of approved members (${s.checked} checked, ${s.ok.length} now confirmed clean).</p>${parts.join("")}
+      <p style="color:#888;font-size:12px;">Full list under Site admin &rarr; Members &rarr; Audit.</p></div>`,
+  }).catch((e) => console.error("Audit email failed:", e.message));
+}
+
+function auditTick() {
+  if (!AUDIT_ON || !AUTO_VERIFY) return;
+  const now = new Date();
+  const et = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+  const day = et.toISOString().slice(0, 10);
+  if (et.getHours() !== AUDIT_HOUR || lastAuditDay === day) return;
+  lastAuditDay = day;
+  runMemberAudit({ trigger: "daily" }).catch((e) => console.error("Member audit failed:", e.message));
+}
+
+app.get("/api/admin/audit", requireAdmin, (req, res) => {
+  const last = db.prepare("SELECT * FROM member_audits ORDER BY ran_at DESC LIMIT 1").get();
+  const pending = auditCandidates().map((r) => ({ id: r.id, name: r.name, email: r.email, number: r.nbcrna_number, reason: (storedCheck(r) || {}).reason || "never checked", auditCheckedAt: r.audit_checked_at || null }));
+  res.json({ running: auditRunning, hour: AUDIT_HOUR, repeatDays: AUDIT_REPEAT_DAYS, on: AUDIT_ON && AUTO_VERIFY, last: last ? { ...JSON.parse(last.summary), id: last.id } : null, pending });
+});
+app.post("/api/admin/audit/run", requireAdmin, async (req, res) => {
+  if (!AUTO_VERIFY) return res.status(400).json({ error: "auto_verify_off" });
+  const summary = await runMemberAudit({ trigger: "admin", force: req.body?.force === true });
+  res.json({ ok: true, summary });
+});
 
 function nbcrnaRecordLine(check) {
   const rec = check && check.record;
@@ -3198,6 +3364,8 @@ const server = app.listen(PORT, () => {
 if (process.env.NODE_ENV !== "test") {
   setTimeout(() => { try { runReviewNudges(); } catch (e) { console.error("Nudge check failed:", e.message); } }, 60 * 1000).unref();
   setInterval(() => { try { runReviewNudges(); } catch (e) { console.error("Nudge check failed:", e.message); } }, NUDGE_CHECK_MS).unref();
+  // Member audit: once a day at AUDIT_HOUR Eastern (checked every 10 minutes).
+  setInterval(() => { try { auditTick(); } catch (e) { console.error("Audit tick failed:", e.message); } }, 10 * 60 * 1000).unref();
 }
 
 // Railway stops the old container with SIGTERM on every deploy. Without a handler,
