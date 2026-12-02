@@ -14,11 +14,17 @@ const PEOPLE = {
   100001: { id: "100001", cert: "100001", name: "Lapsed Person", period: "01/01/2020 - 12/31/2023", status: "Re-Certified" },
   1128914: { id: "147306", cert: "147306", name: "John R Fratianni", period: "01/22/2024 - 07/31/2028", status: "Certified" },
   144366: { id: "990001", cert: "990001", name: "Somebody Else", period: "01/01/2020 - 12/31/2027", status: "Certified" }, // ID collision
+  1134028: { id: "152475", cert: "152475", name: "My Le", period: "01/02/2025 - 01/31/2029", status: "Certified" },
 };
+// The real directory is a substring search: "My" + "Le" returns every "Amy …"
+// with an "L…" surname (66 rows in Dec 2026) and My Le is row ~60.
+const AMYS = Array.from({ length: 30 }, (_, i) => ({ custId: String(200000 + i), name: `Amy ${String.fromCharCode(65 + i)} Lewis` }));
+for (const a of AMYS) PEOPLE[a.custId] = { id: a.custId, cert: a.custId, name: a.name, period: "01/01/2024 - 12/31/2027", status: "Certified" };
 const DIRECTORY = {
   "arif sabir": [{ custId: "1126369", name: "Arif Amos Sabir" }],
   "john fratianni": [{ custId: "1128914", name: "John R Fratianni" }],
   "eric hayslip": [{ custId: "125095", name: "Eric B Hayslip" }],
+  "my le": [...AMYS, { custId: "1134028", name: "My Le" }],
 };
 
 const fakeLookup = async (num) => {
@@ -67,6 +73,23 @@ const now = new Date("2026-09-23T12:00:00Z");
   assert.strictEqual(r.verified, false);
   assert.match(r.reason, /nobody named "jane doe"/);
 
+  // Short name buried under 30 substring matches → her own row is opened first
+  let opened = [];
+  r = await checkApplicant({ name: "My Le", nbcrna_number: "152475" }, now, { ...deps, lookupNbcrna: async (n) => { opened.push(String(n)); return fakeLookup(n); } });
+  assert.strictEqual(r.verified, true, r.reason);
+  assert.strictEqual(r.record.name, "My Le");
+  assert.deepStrictEqual(opened, ["152475", "1134028"], "should open only the direct URL and the name-matching row");
+
+  // Short name, wrong number → the email names her, not the 30 Amys
+  r = await checkApplicant({ name: "My Le", nbcrna_number: "999999" }, now, deps);
+  assert.strictEqual(r.verified, false);
+  assert.match(r.reason, /the directory has My Le \(#152475\) — number doesn't match$/);
+
+  // Only partial matches, nobody actually named that → no_record with a hint
+  r = await checkApplicant({ name: "Mya Lea", nbcrna_number: "999999" }, now, { ...deps, searchDirectory: async () => AMYS });
+  assert.strictEqual(r.kind, "no_record");
+  assert.match(r.reason, /30 partial name matches/);
+
   // Fallback switched off → old behaviour
   process.env.NBCRNA_DIRECTORY = "off";
   r = await checkApplicant({ name: "John Fratianni", nbcrna_number: "147306" }, now, deps);
@@ -84,9 +107,20 @@ const now = new Date("2026-09-23T12:00:00Z");
     <script>
       document.getElementById('aaCRTSubmitBtn').onclick = () => setTimeout(() => {
         const f = document.getElementById('P17800_FIRSTNAME').value, l = document.getElementById('P17800_LASTNAME').value;
-        document.getElementById('out').innerHTML = (f === 'john' && l === 'fratianni')
-          ? '<table><tr><td><a href="f?p=500:17820::::RP,17820:P17820_CUST_ID:1128914">View</a></td><td>John R Fratianni</td><td>01/22/2024</td><td>CA</td></tr></table>'
-          : '<p>No data found</p>';
+        const row = (id, n, d, s) => '<tr><td><a href="f?p=500:17820::::RP,17820:P17820_CUST_ID:' + id + '">View</a></td><td>' + n + '</td><td>' + d + '</td><td>' + s + '</td></tr>';
+        // Like APEX: 25 rows per page plus paginate links carrying {min:N}.
+        const PAGES = [
+          Array.from({ length: 25 }, (_, i) => row(300000 + i, 'Amy ' + i + ' Lewis', '01/01/2010', 'TX')),
+          Array.from({ length: 25 }, (_, i) => row(300025 + i, 'Amy ' + (25 + i) + ' Lewis', '01/01/2010', 'TX')),
+          [row(300050, 'Amy Zed Lewis', '01/01/2010', 'TX'), row(1134028, 'My Le', '01/02/2025', 'WA')],
+        ];
+        window.show = (p) => {
+          const pag = PAGES.map((_, i) => i === p ? '' : '<a href="javascript:apex.widget.report.paginate(\\'x\\', \\'y\\', {min:' + (i * 25 + 1) + ',max:25,fetched:25});" onclick="setTimeout(() => show(' + i + '), 200); return false;">' + (i + 1) + '</a>').join(' ');
+          document.getElementById('out').innerHTML = '<table>' + PAGES[p].join('') + '</table>' + pag;
+        };
+        if (f === 'john' && l === 'fratianni') document.getElementById('out').innerHTML = '<table>' + row(1128914, 'John R Fratianni', '01/22/2024', 'CA') + '</table>';
+        else if (f === 'my' && l === 'le') show(0);
+        else document.getElementById('out').innerHTML = '<p>No data found</p>';
       }, 300);
     </script></body></html>`;
   const srv = http.createServer((req, res) => { res.setHeader("content-type", "text/html"); res.end(page); });
@@ -98,6 +132,11 @@ const now = new Date("2026-09-23T12:00:00Z");
     assert.deepStrictEqual(hits, [{ custId: "1128914", name: "John R Fratianni", initiallyCertified: "01/22/2024", state: "CA" }]);
     hits = await searchDirectory("jane", "doe", { url, launch, timeoutMs: 20000 });
     assert.deepStrictEqual(hits, []);
+    // Three pages of results → all 52 rows, My Le last
+    hits = await searchDirectory("my", "le", { url, launch, timeoutMs: 20000 });
+    assert.strictEqual(hits.length, 52, `expected 52 rows across 3 pages, got ${hits.length}`);
+    assert.deepStrictEqual(hits[51], { custId: "1134028", name: "My Le", initiallyCertified: "01/02/2025", state: "WA" });
+    assert.strictEqual(new Set(hits.map((h) => h.custId)).size, 52, "no page read twice");
   } finally {
     srv.close();
   }
