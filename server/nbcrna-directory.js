@@ -12,6 +12,24 @@ const FIRST_SEL = "#P17800_FIRSTNAME";
 const LAST_SEL = "#P17800_LASTNAME";
 const SUBMIT_SEL = "#aaCRTSubmitBtn";
 const RESULT_LINK_SEL = 'a[href*="P17820_CUST_ID"]';
+const MAX_PAGES = 40; // 25 rows each; a runaway pager stops here
+
+// Runs in the page: one row per result link.
+function readRows(links) {
+  return links.map((a) => {
+    const m = (a.getAttribute("href") || "").match(/P17820_CUST_ID:(\d+)/);
+    const tr = a.closest("tr");
+    const cells = tr ? [...tr.querySelectorAll("td")].map((td) => td.textContent.replace(/\s+/g, " ").trim()) : [];
+    // Row layout: [View] [Name] [Initially Certified] [State]
+    const text = cells.filter((c) => c && !/^view$/i.test(c));
+    return {
+      custId: m ? m[1] : "",
+      name: text[0] || "",
+      initiallyCertified: text.find((c) => /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(c)) || "",
+      state: text.find((c) => /^[A-Z]{2}$/.test(c)) || "",
+    };
+  });
+}
 
 let playwright = null;
 function loadPlaywright() {
@@ -52,21 +70,31 @@ async function searchDirectory(firstName, lastName, { timeoutMs = 45000, url = D
     ]);
     // Give the report a moment to finish rendering every row.
     await page.waitForTimeout(400);
-    return await page.$$eval(RESULT_LINK_SEL, (links) =>
-      links.map((a) => {
-        const m = (a.getAttribute("href") || "").match(/P17820_CUST_ID:(\d+)/);
-        const tr = a.closest("tr");
-        const cells = tr ? [...tr.querySelectorAll("td")].map((td) => td.textContent.replace(/\s+/g, " ").trim()) : [];
-        // Row layout: [View] [Name] [Initially Certified] [State]
-        const text = cells.filter((c) => c && !/^view$/i.test(c));
-        return {
-          custId: m ? m[1] : "",
-          name: text[0] || "",
-          initiallyCertified: text.find((c) => /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(c)) || "",
-          state: text.find((c) => /^[A-Z]{2}$/.test(c)) || "",
-        };
-      })
-    );
+    // The directory matches *substrings* ("My" + "Le" → every "Amy …" with an
+    // "L…" surname, 66 rows) and pages them 25 at a time with
+    // apex.widget.report.paginate links (`{min:26,…}`, `{min:51,…}`). Read every
+    // page, otherwise a short name never reaches its own row (My Le, Dec 2026).
+    const all = [];
+    for (let guard = 0; guard < MAX_PAGES; guard++) {
+      const rows = await page.$$eval(RESULT_LINK_SEL, readRows);
+      all.push(...rows);
+      const firstName = rows[0] ? rows[0].name : "";
+      const clicked = await page.evaluate((wantMin) => {
+        const links = [...document.querySelectorAll('a[href*="paginate"]')];
+        const next = links.find((a) => Number(((a.getAttribute("href") || "").match(/min:(\d+)/) || [])[1]) === wantMin);
+        if (!next) return false;
+        next.click();
+        return true;
+      }, all.length + 1);
+      if (!clicked) break;
+      await page.waitForFunction(
+        ({ sel, prev }) => { const a = document.querySelector(sel); return a && (a.closest("tr") || a).textContent.replace(/\s+/g, " ").trim().indexOf(prev) === -1; },
+        { sel: RESULT_LINK_SEL, prev: firstName },
+        { polling: 250 }
+      );
+      await page.waitForTimeout(300);
+    }
+    return all;
   } finally {
     await browser.close().catch(() => {});
   }
