@@ -152,9 +152,14 @@ async function findByNameAndNumber(name, want, deps) {
   const search = (deps && deps.searchDirectory) || require("./nbcrna-directory").searchDirectory;
   const lookup = (deps && deps.lookupNbcrna) || lookupNbcrna;
   const hits = await search(first, last);
+  // The directory is a substring search ("My" + "Le" returns 66 "Amy L…" rows),
+  // so open the rows whose first and last name really match first, then — if
+  // none of those carries the typed number — a few of the others.
+  const exact = hits.filter((h) => namesMatch(name, h.name));
+  const rest = hits.filter((h) => !exact.includes(h)).slice(0, 10);
   const seen = [];
   let record = null;
-  for (const h of hits.slice(0, 10)) {
+  for (const h of [...exact, ...rest]) {
     if (!h.custId) continue;
     const rec = await lookup(h.custId);
     if (!rec.found) continue;
@@ -164,7 +169,7 @@ async function findByNameAndNumber(name, want, deps) {
       break;
     }
   }
-  return { hits, seen, record };
+  return { hits, exact, seen, record };
 }
 
 // → { verified, kind, reason, record? }  (throws only on network/layout problems)
@@ -182,14 +187,15 @@ async function checkApplicant({ name, nbcrna_number }, now = new Date(), deps = 
     } else if (viaName) {
       const tokens = nameTokens(name);
       const who = `${tokens[0] || ""} ${tokens[tokens.length - 1] || ""}`.trim();
-      if (!viaName.hits.length) {
+      if (!viaName.exact.length) {
+        const partial = viaName.hits.length ? ` (${viaName.hits.length} partial name matches, none named "${who}")` : "";
         return {
           verified: false, kind: "no_record",
-          reason: `no NBCRNA record for #${want}, and nobody named "${who}" in the NBCRNA directory`,
+          reason: `no NBCRNA record for #${want}, and nobody named "${who}" in the NBCRNA directory${partial}`,
           record: rec.found ? rec : undefined,
         };
       }
-      const others = viaName.seen.map((r) => `${r.name} (#${r.certNumber})`);
+      const others = viaName.seen.filter((r) => namesMatch(name, r.name)).map((r) => `${r.name} (#${r.certNumber})`);
       return {
         verified: false, kind: "number",
         reason: `no NBCRNA record for #${want}; the directory has ${others.length ? others.join(", ") : `"${who}" with a different number`} — number doesn't match`,
