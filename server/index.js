@@ -2612,6 +2612,31 @@ app.delete("/api/admin/reviews/:id", requireAdmin, (req, res) => {
   db.prepare("UPDATE review_flags SET status='resolved', resolved_at=?, resolved_by='delete' WHERE review_id = ? AND status = 'open'").run(new Date().toISOString(), row.id);
   res.json({ ok: true });
 });
+// Admin removes ONE section (hospital / agency / agent / group) from a review and keeps the rest.
+// The same columns reviewColumns() blanks when a member leaves a section out. The last remaining
+// section can't be removed this way — that is a whole-review delete. The post date is untouched
+// and edited_at is not set (it means "the member edited this").
+const REVIEW_SECTION_COLUMNS = {
+  hospital: { hospital_name: "", hospital_city: "", hospital_state: "", hospital_ratings: "{}", hospital_would_return: "", hospital_comment: "", hospital_notes: "{}" },
+  agency: { agency_name: "", agency_agent_ratings: "{}", agency_agent_would_return: "", agency_agent_comment: "", agency_agent_notes: "{}", pay_rate: null, pay_range: "", travel_covered: "" },
+  agent: { agent_name: "", agent_ratings: "{}", agent_would_return: "", agent_comment: "", agent_notes: "{}" },
+  group: { group_name: "", group_ratings: "{}", group_would_return: "", group_comment: "", group_notes: "{}", staff_pay_type: "", staff_pay_range: "", family_insurance: "", pto_weeks: "", prn_rate: "" },
+};
+const REVIEW_SECTION_NAME_COLUMN = { hospital: "hospital_name", agency: "agency_name", agent: "agent_name", group: "group_name" };
+app.delete("/api/admin/reviews/:id/section/:section", requireAdmin, (req, res) => {
+  const section = String(req.params.section || "");
+  const cols = REVIEW_SECTION_COLUMNS[section];
+  if (!cols) return res.status(400).json({ error: "bad_section" });
+  const row = db.prepare("SELECT * FROM reviews WHERE id = ?").get(req.params.id);
+  if (!row) return res.status(404).json({ error: "not_found" });
+  if (!row[REVIEW_SECTION_NAME_COLUMN[section]]) return res.status(404).json({ error: "section_not_on_review" });
+  const remaining = Object.keys(REVIEW_SECTION_NAME_COLUMN).filter((s) => s !== section && row[REVIEW_SECTION_NAME_COLUMN[s]]);
+  if (remaining.length === 0) return res.status(400).json({ error: "last_section", detail: "That is the only section on this review. Delete the whole review instead." });
+  const names = Object.keys(cols);
+  db.prepare(`UPDATE reviews SET ${names.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`).run(...names.map((c) => cols[c]), row.id);
+  const updated = db.prepare("SELECT * FROM reviews WHERE id = ?").get(row.id);
+  res.json({ ok: true, review: adminReview(updated) });
+});
 app.post("/api/admin/scan/run", requireAdmin, async (req, res) => {
   try {
     const out = await runReviewScan({ all: !!req.body?.all, notify: req.body?.notify !== false });

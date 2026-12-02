@@ -365,6 +365,8 @@ const state = {
   adminFlagsMeta: {},        // lastScan, scanHour
   adminFlagNote: "",
   adminShowClosedFlags: false,
+  adminSectionArmed: null,   // "reviewId::section" waiting for its second tap (admin remove-section)
+  adminSectionNote: "",
   adminDeleteArmed: null,    // review id whose Delete button is waiting for its second tap
   adminTierArmed: null,      // member id whose "pull reviews" button is waiting for its second tap
   adminDeclare: null,        // role-check overview from /api/admin/declare
@@ -2743,11 +2745,25 @@ function mineHtml() {
 // The scored sections of one review — group / agency / agent / hospital — without any
 // header or buttons around them. Shared by "My reviews" and the admin review views so
 // the admin sees exactly what the member posted.
-function reviewBodyHtml(r) {
+// Admin-only "remove this section" control under a section's header — first tap arms it, second confirms.
+function sectionRemoveHtml(r, section) {
+  const label = { group: "anesthesia group", agency: "agency", agent: "agent", hospital: "hospital" }[section];
+  const key = `${r.id}::${section}`;
+  if (state.adminSectionArmed === key) {
+    return `<div class="admin-section-remove" style="margin:2px 0 6px">
+      <span style="font-size:12px;color:#8C3A32">Remove the ${label} section? The rest of the review stays. This can't be undone.</span>
+      <button class="tiny-btn reject" style="margin-left:6px" data-sec-remove="${key}::confirm">Yes, remove ${label}</button>
+      <button class="tiny-btn" style="margin-left:6px" data-sec-remove="${key}::cancel">Cancel</button>
+    </div>`;
+  }
+  return `<div class="admin-section-remove" style="margin:2px 0 6px"><button class="tiny-btn" data-sec-remove="${key}::arm">Remove ${label} section</button></div>`;
+}
+function reviewBodyHtml(r, admin) {
   return `
       ${r.groupName ? `
       <div style="margin-bottom:10px;padding-left:10px;border-left:3px solid ${COLORS.group}">
         <div style="font-size:11px;color:${COLORS.group};font-weight:700">ANESTHESIA GROUP: ${esc(r.groupName)}</div>
+        ${admin ? sectionRemoveHtml(r, "group") : ""}
         <div style="display:flex;align-items:center;gap:8px;margin:4px 0">
           ${starsHtml(Math.round(weighted(GROUP_CATEGORIES, r.groupRatings)), 14)}
           <span style="font-size:13px;font-weight:700">${weighted(GROUP_CATEGORIES, r.groupRatings).toFixed(1)} out of 5.0</span>
@@ -2761,6 +2777,7 @@ function reviewBodyHtml(r) {
       ${r.agencyName ? `
       <div style="margin-bottom:10px;padding-left:10px;border-left:3px solid ${COLORS.agency}">
         <div style="font-size:11px;color:${COLORS.agency};font-weight:700">AGENCY: ${esc(r.agencyName)}</div>
+        ${admin ? sectionRemoveHtml(r, "agency") : ""}
         <div style="display:flex;align-items:center;gap:8px;margin:4px 0">
           ${starsHtml(Math.round(weighted(AGENCY_CATEGORIES, r.agencyAgentRatings)), 14)}
           <span style="font-size:13px;font-weight:700">${weighted(AGENCY_CATEGORIES, r.agencyAgentRatings).toFixed(1)} out of 5.0</span>
@@ -2775,6 +2792,7 @@ function reviewBodyHtml(r) {
       ${r.agentName ? `
       <div style="margin-bottom:10px;padding-left:10px;border-left:3px solid ${COLORS.agent}">
         <div style="font-size:11px;color:${COLORS.agent};font-weight:700">AGENT: ${esc(r.agentName)}</div>
+        ${admin ? sectionRemoveHtml(r, "agent") : ""}
         ${weighted(AGENT_CATEGORIES, r.agentRatings) > 0 ? `
         <div style="display:flex;align-items:center;gap:8px;margin:4px 0">
           ${starsHtml(Math.round(weighted(AGENT_CATEGORIES, r.agentRatings)), 14)}
@@ -2788,6 +2806,7 @@ function reviewBodyHtml(r) {
       ${r.hospitalName ? `
       <div style="padding-left:10px;border-left:3px solid ${COLORS.hospital}">
         <div style="font-size:11px;color:${COLORS.hospital};font-weight:700">HOSPITAL: ${esc(r.hospitalName)}${locationLabel(r) ? ` — ${esc(locationLabel(r))}` : ""}</div>
+        ${admin ? sectionRemoveHtml(r, "hospital") : ""}
         <div style="display:flex;align-items:center;gap:8px;margin:4px 0">
           ${starsHtml(Math.round(weighted(HOSPITAL_CATEGORIES, r.hospitalRatings)), 14)}
           <span style="font-size:13px;font-weight:700">${weighted(HOSPITAL_CATEGORIES, r.hospitalRatings).toFixed(1)} out of 5.0</span>
@@ -4856,7 +4875,7 @@ function adminReviewCardHtml(r) {
           ${r.anonymous ? `<div><span class="badge anon">🔒 POSTED ANONYMOUSLY</span></div>` : ""}
         </span>
       </div>
-      ${reviewBodyHtml(r)}
+      ${reviewBodyHtml(r, true)}
     </div>`;
 }
 
@@ -5050,13 +5069,36 @@ function adminReviewsSection() {
   const rows = state.adminReviews.filter((r) => !q || reviewHaystack(r).includes(q));
   return `
     <div class="section-label" style="margin:10px 0 6px">REVIEWS (${state.adminReviews.length}) &middot; NEWEST FIRST</div>
-    <p class="hint-text" style="margin-top:0">Every review is anonymous to members — they only ever see "Anonymous CRNA." You see the names here.</p>
+    <p class="hint-text" style="margin-top:0">Every review is anonymous to members — they only ever see "Anonymous CRNA." You see the names here. Each section has a "Remove … section" button that takes out just that section and keeps the rest of the review.</p>
+    ${state.adminSectionNote ? `<p class="hint-text" style="margin-top:0;font-weight:700">${esc(state.adminSectionNote)}</p>` : ""}
     <input id="admin-review-filter" class="search-input" type="search" placeholder="Filter by CRNA, hospital, agency, agent, group or comment" value="${esc(state.adminReviewFilter)}" />
     ${rows.length === 0 ? `<p class="hint-text">${q ? "Nothing matches that." : "No reviews posted yet."}</p>` : ""}
     ${rows.map(adminReviewCardHtml).join("")}`;
 }
 
 function attachAdminReviewHandlers() {
+  document.querySelectorAll("[data-sec-remove]").forEach((btn) => {
+    btn.onclick = async () => {
+      const [reviewId, section, action] = btn.dataset.secRemove.split("::");
+      if (action === "arm") { state.adminSectionArmed = `${reviewId}::${section}`; state.adminSectionNote = ""; paintAdmin(); return; }
+      if (action === "cancel") { state.adminSectionArmed = null; paintAdmin(); return; }
+      btn.disabled = true;
+      try {
+        const out = await api(`/api/admin/reviews/${reviewId}/section/${section}`, { method: "DELETE" });
+        const swap = (list) => (list || []).map((x) => (x.id === reviewId ? out.review : x));
+        state.adminReviews = state.adminReviews ? swap(state.adminReviews) : state.adminReviews;
+        Object.keys(state.adminMemberReviews).forEach((k) => { state.adminMemberReviews[k] = swap(state.adminMemberReviews[k]); });
+        state.adminSectionArmed = null;
+        state.adminSectionNote = `Removed the ${section} section. The rest of the review is unchanged.`;
+        await loadReviews().catch(() => {});
+        paintAdmin();
+      } catch (e) {
+        state.adminSectionArmed = null;
+        state.adminSectionNote = e && e.message ? `Couldn't remove that section (${e.message}).` : "Couldn't remove that section.";
+        paintAdmin();
+      }
+    };
+  });
   const el = document.getElementById("admin-review-filter");
   if (!el) return;
   el.oninput = () => {
@@ -5084,10 +5126,10 @@ function memberReviewsHtml(r) {
   const rows = state.adminMemberReviews[r.id];
   if (!rows) return `<p class="hint-text">Loading their reviews…</p>`;
   if (rows.length === 0) return `<p class="hint-text">${esc(r.name)} hasn't posted a review yet.</p>`;
-  return `<div class="member-reviews">${rows.map((rev) => `
+  return `<div class="member-reviews">${state.adminSectionNote ? `<p class="hint-text" style="font-weight:700">${esc(state.adminSectionNote)}</p>` : ""}${rows.map((rev) => `
     <div class="card" style="margin:8px 0">
       <div style="font-size:12px;color:#6B756F;margin-bottom:6px">${new Date(rev.date).toLocaleDateString()}${rev.editedAt ? " · edited" : ""}${rev.anonymous ? ` · <span class="badge anon">🔒 ANONYMOUS</span>` : ""}</div>
-      ${reviewBodyHtml(rev)}
+      ${reviewBodyHtml(rev, true)}
     </div>`).join("")}</div>`;
 }
 
